@@ -48,7 +48,6 @@ const apiHeaders = (whatsappId) => ({
 });
 
 const vinculados = new Set();
-const ultimaTransacao = {};
 
 const client = new Client({
     authStrategy: new LocalAuth({ clientId: "finanzas-bot" }),
@@ -121,7 +120,6 @@ async function verificarVinculo(whatsappId) {
 async function tratarDesvinculo(error, message) {
     if (error.response?.status === 401 && error.response.data?.erro === "nao_vinculado") {
         vinculados.delete(message.from);
-        delete ultimaTransacao[message.from];
         await message.reply('Sua conta foi desconectada. Envie "oi" para conectar novamente.');
         return true;
     }
@@ -233,10 +231,9 @@ async function registrar(message, t) {
         : { descricao, valor: t.valor, data, categoria, tipo: fixa ? "fixa" : "variável" };
 
     try {
-        const resposta = await api.post(isEntrada ? "/entradas" : "/saidas", payload, {
+        await api.post(isEntrada ? "/entradas" : "/saidas", payload, {
             headers: apiHeaders(whatsappId),
         });
-        ultimaTransacao[whatsappId] = { tipo, id: resposta.data.id };
 
         const cfg = (isEntrada ? CATEGORIAS_ENTRADA : CATEGORIAS_SAIDA)[categoria];
         const quando = data === hojeSP() ? "hoje" : formatarDataBR(data);
@@ -268,25 +265,28 @@ Errou? Envie *desfazer*.`
 }
 
 async function desfazer(message) {
-    const whatsappId = message.from;
-    const ultima = ultimaTransacao[whatsappId];
-
-    if (!ultima) {
-        await message.reply("Não encontrei um lançamento recente para desfazer.");
-        return;
-    }
-
+    // O backend apaga o lançamento mais recente do usuário (entrada ou
+    // saída) e devolve o que foi removido. O bot não pode apagar por id:
+    // a allowlist de rotas do bot bloqueia DELETE /entradas|saidas/{id}.
     try {
-        const rota = ultima.tipo === "entrada" ? "entradas" : "saidas";
-        await api.delete(`/${rota}/${ultima.id}`, { headers: apiHeaders(whatsappId) });
-        delete ultimaTransacao[whatsappId];
-        await message.reply("↩️ Lançamento desfeito.");
+        const { data } = await api.post(
+            "/lancamentos/desfazer-ultimo",
+            {},
+            { headers: apiHeaders(message.from) }
+        );
+        const detalhe = data?.descricao
+            ? `: ${data.descricao} · ${formatCurrency(data.valor)}`
+            : "";
+        await message.reply(`↩️ Lançamento desfeito${detalhe}.`);
     } catch (error) {
         if (await tratarDesvinculo(error, message)) return;
 
         if (error.response?.status === 404) {
-            delete ultimaTransacao[whatsappId];
-            await message.reply("Esse lançamento já não existe mais.");
+            await message.reply("Não encontrei um lançamento recente para desfazer.");
+        } else if (error.response?.status === 409) {
+            await message.reply(
+                "⚠️ O último lançamento é um aporte de meta e só pode ser removido pela tela de Metas no site."
+            );
         } else {
             logErroApi("undo_failed", error);
             await message.reply("⚠️ Não consegui desfazer agora. Tente novamente em instantes.");
@@ -390,7 +390,6 @@ async function desconectar(message) {
         logErroApi("unlink_failed", error);
     }
     vinculados.delete(whatsappId);
-    delete ultimaTransacao[whatsappId];
     await message.reply('Você foi desconectado. 👋\n\nPara usar o bot novamente, envie "oi".');
 }
 
