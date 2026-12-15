@@ -1,15 +1,43 @@
+require("dotenv").config();
+
 const { Client, LocalAuth } = require("whatsapp-web.js");
 const qrcode = require("qrcode-terminal");
 const axios = require("axios");
+const {
+    TZ,
+    semAcento,
+    hojeSP,
+    mesAtualSP,
+    formatarDataBR,
+    CATEGORIAS_SAIDA,
+    CATEGORIAS_ENTRADA,
+    interpretarTransacao,
+    classificarTransacao,
+} = require("./parser");
 
 const API_BASE_URL =
     process.env.API_BASE_URL || "https://finanzas-backend-rmik.onrender.com/api";
 const BOT_API_KEY = process.env.BOT_API_KEY;
 const SITE_URL = process.env.SITE_URL || "https://finanzas.dev.br";
-const TZ = "America/Sao_Paulo";
+
+// Log estruturado (uma linha JSON por evento). Nunca registrar corpo de
+// mensagem, número do usuário, payload da API ou a BOT_API_KEY.
+const log = (level, event, meta = {}) => {
+    const line = JSON.stringify({ ts: new Date().toISOString(), level, event, ...meta });
+    if (level === "error") console.error(line);
+    else console.log(line);
+};
+
+// Resume um erro de API sem despejar a resposta (que pode conter dados do usuário).
+const logErroApi = (event, error) =>
+    log("error", event, {
+        status: error.response?.status ?? null,
+        codigo: error.response?.data?.erro ?? error.code ?? null,
+    });
 
 if (!BOT_API_KEY) {
-    console.error("❌ Defina a variável de ambiente BOT_API_KEY antes de iniciar o bot.");
+    log("error", "config_missing", { variavel: "BOT_API_KEY" });
+    console.error("Defina a variável de ambiente BOT_API_KEY antes de iniciar o bot.");
     process.exit(1);
 }
 
@@ -29,202 +57,52 @@ const client = new Client({
     },
 });
 
+// Reconexão com backoff exponencial (1s, 2s, 4s, ...) limitado a 60s,
+// para não martelar o WhatsApp Web quando a sessão cai em loop.
+const RECONNECT_BASE_MS = 1000;
+const RECONNECT_MAX_MS = 60000;
+let reconnectAttempts = 0;
+let reconnectTimer = null;
+
+function agendarReconexao(motivo) {
+    if (reconnectTimer) return;
+    const delay = Math.min(RECONNECT_BASE_MS * 2 ** reconnectAttempts, RECONNECT_MAX_MS);
+    reconnectAttempts += 1;
+    log("warn", "reconnect_scheduled", { motivo, tentativa: reconnectAttempts, delayMs: delay });
+    reconnectTimer = setTimeout(async () => {
+        reconnectTimer = null;
+        try {
+            await client.initialize();
+        } catch (error) {
+            logErroApi("reconnect_failed", error);
+            agendarReconexao("initialize_failed");
+        }
+    }, delay);
+}
+
 client.on("qr", (qr) => {
     qrcode.generate(qr, { small: true });
-    console.log("QR RECEIVED. Scan this QR code with your WhatsApp linked devices.");
+    log("info", "qr_received");
+    console.log("Escaneie o QR code acima em WhatsApp > Aparelhos conectados.");
 });
 
 client.on("ready", () => {
-    console.log("✅ WhatsApp Client está pronto! O bot está conectado e pronto para receber mensagens.");
-    console.log(`Conectando ao backend em: ${API_BASE_URL}`);
+    reconnectAttempts = 0;
+    log("info", "ready", { apiBaseUrl: API_BASE_URL });
 });
 
-client.on("auth_failure", (msg) => {
-    console.error("❌ Falha na Autenticação:", msg);
+client.on("auth_failure", () => {
+    log("error", "auth_failure");
+    agendarReconexao("auth_failure");
 });
 
 client.on("disconnected", (reason) => {
-    console.log("Cliente desconectado", reason);
-    client.initialize();
+    log("warn", "disconnected", { reason: String(reason) });
+    agendarReconexao("disconnected");
 });
 
 const formatCurrency = (value) =>
     new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" }).format(value);
-
-const semAcento = (s) => s.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-
-const hojeSP = () => new Date().toLocaleDateString("en-CA", { timeZone: TZ }); // AAAA-MM-DD
-const mesAtualSP = () => hojeSP().slice(0, 7);
-const formatarDataBR = (iso) => iso.split("-").reverse().join("/");
-
-const somarDias = (iso, dias) => {
-    const [y, m, d] = iso.split("-").map(Number);
-    return new Date(Date.UTC(y, m - 1, d + dias)).toISOString().slice(0, 10);
-};
-
-const CATEGORIAS_SAIDA = {
-    alimentacao: {
-        icone: "🍽️",
-        nome: "Alimentação",
-        palavras: ["mercado", "supermercado", "padaria", "restaurante", "lanche", "almoco", "jantar", "cafe", "pizza", "ifood", "comida", "coca", "refrigerante", "bebida", "acai", "hamburguer", "feira", "acougue", "sorvete", "delivery", "marmita", "agua", "suco", "cerveja"],
-    },
-    transporte: {
-        icone: "🚗",
-        nome: "Transporte",
-        palavras: ["uber", "taxi", "onibus", "metro", "gasolina", "combustivel", "estacionamento", "pedagio", "passagem", "oficina", "ipva", "corrida", "etanol", "trem"],
-    },
-    moradia: {
-        icone: "🏠",
-        nome: "Moradia",
-        palavras: ["aluguel", "condominio", "luz", "energia", "gas", "iptu", "internet", "reforma", "moveis", "limpeza"],
-    },
-    lazer: {
-        icone: "🎮",
-        nome: "Lazer",
-        palavras: ["cinema", "bar", "festa", "show", "jogo", "viagem", "passeio", "balada", "ingresso", "parque", "hotel", "game"],
-    },
-    saude: {
-        icone: "💊",
-        nome: "Saúde",
-        palavras: ["farmacia", "remedio", "medico", "consulta", "dentista", "exame", "hospital", "psicologo", "academia", "plano", "vacina"],
-    },
-    educacao: {
-        icone: "📚",
-        nome: "Educação",
-        palavras: ["curso", "faculdade", "escola", "livro", "mensalidade", "matricula", "udemy", "apostila", "material"],
-    },
-    assinaturas: {
-        icone: "📺",
-        nome: "Assinaturas",
-        palavras: ["netflix", "spotify", "disney", "prime", "hbo", "youtube", "icloud", "assinatura", "deezer", "globoplay", "max"],
-    },
-    outros: { icone: "💸", nome: "Outros", palavras: [] },
-};
-
-const CATEGORIAS_ENTRADA = {
-    salario: {
-        icone: "💼",
-        nome: "Salário",
-        palavras: ["salario", "ordenado", "holerite", "ferias", "13o", "decimo"],
-    },
-    freelance: {
-        icone: "💻",
-        nome: "Freelance",
-        palavras: ["freela", "freelance", "freelancer", "bico", "servico", "projeto"],
-    },
-    investimento: {
-        icone: "📈",
-        nome: "Investimento",
-        palavras: ["rendimento", "dividendo", "dividendos", "juros", "cdb", "tesouro", "fii", "acoes", "lucro"],
-    },
-    presente: {
-        icone: "🎁",
-        nome: "Presente",
-        palavras: ["presente", "mesada", "doacao", "premio", "aniversario"],
-    },
-    reembolso: {
-        icone: "↩️",
-        nome: "Reembolso",
-        palavras: ["reembolso", "estorno", "devolucao", "cashback"],
-    },
-    outros: { icone: "💰", nome: "Outros", palavras: [] },
-};
-
-const PALAVRAS_FIXAS = [
-    "aluguel", "condominio", "luz", "energia", "agua", "internet", "iptu", "netflix", "spotify",
-    "disney", "prime", "hbo", "youtube", "icloud", "globoplay", "deezer", "assinatura",
-    "mensalidade", "seguro", "financiamento", "parcela", "fixa", "fixo",
-];
-
-const palavrasDe = (descNorm) => descNorm.split(/[^a-z0-9]+/).filter(Boolean);
-
-function inferirCategoria(mapa, descNorm) {
-    const palavras = palavrasDe(descNorm);
-    for (const [chave, cfg] of Object.entries(mapa)) {
-        if (palavras.some((p) => cfg.palavras.includes(p))) return chave;
-    }
-    return null;
-}
-
-const PALAVRAS_SAIDA = new Set(["saida", "saidas", "gasto", "gastei", "despesa", "paguei", "comprei", "compra", "debito"]);
-const PALAVRAS_ENTRADA = new Set(["entrada", "entradas", "recebi", "ganhei", "receita", "recebimento", "credito"]);
-const RUIDO = new Set(["r$", "reais", "real"]);
-
-function parseValor(tok) {
-    const t = tok.replace(/^r\$/i, "");
-    if (!/^\d[\d.,]*$/.test(t)) return null;
-
-    let limpo;
-    if (/^\d{1,3}(\.\d{3})+(,\d{1,2})?$/.test(t)) {
-        limpo = t.replace(/\./g, "").replace(",", ".");
-    } else if (/^\d+(,\d{1,2})?$/.test(t)) {
-        limpo = t.replace(",", ".");
-    } else if (/^\d+\.\d{1,2}$/.test(t)) {
-        limpo = t; // 35.50
-    } else {
-        return null;
-    }
-
-    const v = Number(limpo);
-    return v > 0 && v < 1e9 ? Math.round(v * 100) / 100 : null;
-}
-
-function parseData(norm) {
-    const hoje = hojeSP();
-    if (norm === "hoje") return hoje;
-    if (norm === "ontem") return somarDias(hoje, -1);
-    if (norm === "anteontem") return somarDias(hoje, -2);
-
-    const m = norm.match(/^(\d{1,2})\/(\d{1,2})(?:\/(\d{2}|\d{4}))?$/);
-    if (!m) return null;
-
-    const dia = Number(m[1]);
-    const mes = Number(m[2]);
-    let ano = m[3] ? Number(m[3]) : Number(hoje.slice(0, 4));
-    if (m[3] && m[3].length === 2) ano += 2000;
-
-    const teste = new Date(Date.UTC(ano, mes - 1, dia));
-    if (teste.getUTCFullYear() !== ano || teste.getUTCMonth() !== mes - 1 || teste.getUTCDate() !== dia) {
-        return null;
-    }
-
-    let iso = teste.toISOString().slice(0, 10);
-    if (!m[3] && iso > hoje) iso = `${ano - 1}-${iso.slice(5)}`;
-    return iso;
-}
-
-function interpretarTransacao(texto) {
-    const tokens = texto.trim().replace(/\s+/g, " ").split(" ");
-    let tipo = null;
-    let valor = null;
-    let dataISO = null;
-    const descTokens = [];
-
-    for (const tok of tokens) {
-        const norm = semAcento(tok.toLowerCase());
-
-        if (RUIDO.has(norm)) continue;
-        if (!tipo && PALAVRAS_SAIDA.has(norm)) { tipo = "saida"; continue; }
-        if (!tipo && PALAVRAS_ENTRADA.has(norm)) { tipo = "entrada"; continue; }
-        if (valor === null) {
-            const v = parseValor(tok);
-            if (v !== null) { valor = v; continue; }
-        }
-        if (!dataISO) {
-            const d = parseData(norm);
-            if (d) { dataISO = d; continue; }
-        }
-        descTokens.push(tok);
-    }
-
-    if (valor === null) return null;
-
-    // "gastei 35 no mercado" -> tira a preposição do começo da descrição
-    let descricao = descTokens.join(" ").replace(/^((no|na|nos|nas|em|de|do|da|com|para|pra|pro|um|uma)\s+)+/i, "").trim();
-    if (descricao) descricao = descricao.charAt(0).toUpperCase() + descricao.slice(1);
-
-    return { tipo, valor, dataISO, descricao };
-}
 
 async function verificarVinculo(whatsappId) {
     if (vinculados.has(whatsappId)) return true;
@@ -275,7 +153,7 @@ async function conectar(message, body) {
         } else if (erro === "codigo_invalido") {
             await message.reply("❌ Código inválido ou expirado. Gere um novo código no site (Configurações) e tente de novo.");
         } else {
-            console.error("Erro ao vincular:", error.response?.data || error.message);
+            logErroApi("link_failed", error);
             await message.reply("⚠️ Não consegui concluir a conexão agora. Tente novamente em instantes.");
         }
     }
@@ -344,24 +222,15 @@ async function avisoOrcamento(whatsappId, categoria) {
 
 async function registrar(message, t) {
     const whatsappId = message.from;
-    const descNorm = semAcento((t.descricao || "").toLowerCase());
-
-    const tipo = t.tipo || (inferirCategoria(CATEGORIAS_ENTRADA, descNorm) ? "entrada" : "saida");
+    const { tipo, categoria, fixa } = classificarTransacao(t);
     const isEntrada = tipo === "entrada";
 
     const descricao = (t.descricao || (isEntrada ? "Entrada via WhatsApp" : "Saída via WhatsApp")).slice(0, 255);
     const data = t.dataISO || hojeSP();
 
-    let categoria;
-    let payload;
-    if (isEntrada) {
-        categoria = inferirCategoria(CATEGORIAS_ENTRADA, descNorm) || "outros";
-        payload = { descricao, valor: t.valor, data, categoria };
-    } else {
-        categoria = inferirCategoria(CATEGORIAS_SAIDA, descNorm) || "outros";
-        const fixa = palavrasDe(descNorm).some((p) => PALAVRAS_FIXAS.includes(p));
-        payload = { descricao, valor: t.valor, data, categoria, tipo: fixa ? "fixa" : "variável" };
-    }
+    const payload = isEntrada
+        ? { descricao, valor: t.valor, data, categoria }
+        : { descricao, valor: t.valor, data, categoria, tipo: fixa ? "fixa" : "variável" };
 
     try {
         const resposta = await api.post(isEntrada ? "/entradas" : "/saidas", payload, {
@@ -389,7 +258,7 @@ Errou? Envie *desfazer*.`
     } catch (error) {
         if (await tratarDesvinculo(error, message)) return;
 
-        console.error("Erro ao registrar:", error.response?.data || error.message);
+        logErroApi("register_failed", error);
         if (error.response?.status === 400) {
             await message.reply("❌ Não consegui registrar: confira o valor e a descrição.");
         } else {
@@ -419,7 +288,7 @@ async function desfazer(message) {
             delete ultimaTransacao[whatsappId];
             await message.reply("Esse lançamento já não existe mais.");
         } else {
-            console.error("Erro ao desfazer:", error.response?.data || error.message);
+            logErroApi("undo_failed", error);
             await message.reply("⚠️ Não consegui desfazer agora. Tente novamente em instantes.");
         }
     }
@@ -472,7 +341,7 @@ async function resumoDoMes(message) {
         await message.reply(texto);
     } catch (error) {
         if (await tratarDesvinculo(error, message)) return;
-        console.error("Erro no resumo:", error.response?.data || error.message);
+        logErroApi("summary_failed", error);
         await message.reply("⚠️ Não consegui buscar o resumo agora. Tente novamente em instantes.");
     }
 }
@@ -508,7 +377,7 @@ async function extrato(message) {
         await message.reply(texto);
     } catch (error) {
         if (await tratarDesvinculo(error, message)) return;
-        console.error("Erro no extrato:", error.response?.data || error.message);
+        logErroApi("statement_failed", error);
         await message.reply("⚠️ Não consegui buscar o extrato agora. Tente novamente em instantes.");
     }
 }
@@ -518,7 +387,7 @@ async function desconectar(message) {
     try {
         await api.delete("/whatsapp/vinculo", { headers: apiHeaders(whatsappId) });
     } catch (error) {
-        console.error("Erro ao desconectar:", error.response?.data || error.message);
+        logErroApi("unlink_failed", error);
     }
     vinculados.delete(whatsappId);
     delete ultimaTransacao[whatsappId];
@@ -585,7 +454,7 @@ client.on("message", async (message) => {
 
         await message.reply(textoNaoEntendi());
     } catch (error) {
-        console.error("Erro ao processar mensagem:", error.response?.data || error.message);
+        logErroApi("message_failed", error);
         await message.reply("⚠️ Não consegui falar com o servidor agora. Tente novamente em instantes.");
     }
 });
