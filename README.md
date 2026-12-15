@@ -53,7 +53,7 @@ whole ecosystem.
 | `entrada 2000 salário` / `recebi 300 freela` | Register income |
 | `saldo` (also `resumo`, `mes`) | Month summary: income, expenses, goal deposits, balance, top 3 categories |
 | `extrato` (also `ultimos`, `historico`) | Last 8 transactions |
-| `desfazer` | Delete the last transaction registered through the bot |
+| `desfazer` | Undo the most recent transaction (via `POST /api/lancamentos/desfazer-ultimo`; goal contributions are refused) |
 | `ajuda` (also `menu`, `help`, `?`, greetings) | Help message |
 | `desconectar` (also `sair`) | Unlink this number from the account |
 
