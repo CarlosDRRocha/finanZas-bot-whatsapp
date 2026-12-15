@@ -1,3 +1,13 @@
-node_modules
-.wwebjs_auth
-.wwebjs_cache
+node_modules/
+
+# Secrets / local config — never commit (BOT_API_KEY lives here locally)
+.env
+.env.*
+!.env.example
+
+# WhatsApp Web session (LocalAuth) — equivalent to being logged in as the bot
+# number; treat like a credential, never commit or share.
+.wwebjs_auth/
+.wwebjs_cache/
+
+*.log
