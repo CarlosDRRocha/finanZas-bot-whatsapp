@@ -1,5 +1,7 @@
 # FinanZas WhatsApp Bot
 
+[![CI](https://github.com/CarlosDRRocha/finanZas-bot-whatsapp/actions/workflows/ci.yml/badge.svg)](https://github.com/CarlosDRRocha/finanZas-bot-whatsapp/actions/workflows/ci.yml)
+
 WhatsApp companion for **FinanZas**, a personal finance manager. Users register
 income and expenses in natural language (PT-BR) and check their monthly summary
 without leaving the chat:
